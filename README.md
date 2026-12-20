@@ -4,12 +4,14 @@
 
 ## 核心特性
 
-- **开机无黑框静默登录**：通过开机启动快捷方式调用 `wscript.exe` 后台执行，开机不弹命令行窗口。
-- **DPAPI 本机加密存储**：账号密码经 Windows DPAPI（`Export-Clixml`）绑定当前系统用户加密保存至本机 `%LOCALAPPDATA%\NTIT-AutoLogin\config.clixml`，不以明文存储，不写入仓库目录。
-- **休眠唤醒 / 插拔网线自动重连**：支持注册 Windows 计划任务监听网络连通事件（`Microsoft-Windows-NetworkProfile/Operational` 事件 ID `10000`），断线重插或睡眠唤醒后自动重新认证。
-- **自动绕过系统代理**：内置 HTTP 探测与门户请求强制绕过本地代理（`Proxy = $null`），避免开着代理软件时无法命中认证网关。
+- **开机即连（无需登录 Windows）**：支持系统级 `NT AUTHORITY\SYSTEM` 模式，电脑开机停留在锁屏界面时即可自动连网，兼容快速启动与休眠唤醒，无需先输入 Windows 密码进入桌面。
+- **三触发器快速重连**：系统级计划任务同时监听 **系统启动（BootTrigger）**、**网络连通（NetworkProfile 事件 ID `10000`）** 和 **睡眠/休眠唤醒（Power-Troubleshooter 事件 ID `1`）**，延迟 1 秒立即触发。
+- **快速连通探测**：绕过系统代理（`Proxy = $null`），采用 `msftconnecttest` + `generate_204` + 裸 IP 兜底探测，登录成功后毫秒级快速确认外网状态，避免重定向耗时。
+- **本机加密与权限隔离**：
+  - 开机即连模式：脚本与凭据独立部署在 `%ProgramData%\NTIT-AutoLogin\`（不依赖 OneDrive 同步目录），密码经 Windows DPAPI（`LocalMachine`）加密保存为 `boot-config.json`，并收紧 NTFS ACL 仅允许 `SYSTEM` 与 `Administrators` 读取。
+  - 登录后连接模式：密码经 Windows DPAPI（`CurrentUser`）加密保存至 `%LOCALAPPDATA%\NTIT-AutoLogin\config.clixml`。
 - **兼容动态加密与安全校验**：自动探测 `pageInfo` 配置，支持分段 RSA 密码加密；若检测到图形验证码或短信认证则安全中止并记录日志，不绕过任何安全验证。
-- **单实例互斥**：使用系统命名互斥锁避免并发重复提交，错误密码类响应自动停止重试以防锁定账号。
+- **单实例互斥**：使用系统命名互斥锁避免多触发器并发重复提交；密码错误类响应自动停止重试以防锁定账号。
 
 ## 快速开始
 
@@ -19,42 +21,46 @@
    git clone https://github.com/whb1534347091-netizen/ntit-campus-net-autologin.git
    ```
 
-2. **首次初始化配置（只需执行一次）**
+2. **运行配置向导**
    双击运行 **`setup.cmd`**：
-   - 输入本人的校园网账号（学号/工号）与登录密码（输入时隐藏显示）；
-   - 按序号选择对应的网络服务/运营商（`1` 电信 / `2` 校园网 / `3` 联通 / `4` 移动 / `5` 自定义服务名）；
-   - 如有单独的运营商密码则按提示输入，否则直接回车跳过；
-   - 向导会自动加密保存凭据、添加开机启动项、尝试注册断线重连计划任务，并立即执行一次连通性测试。
+   - **模式一：开机即连模式（推荐）**：无需登录 Windows 即可在开机/唤醒后自动联网。向导会自动弹出 UAC 请求管理员权限；**如果本机之前已经配置过旧版用户模式，会自动检测并询问是否直接沿用现有账号密码，一键升级无需重输**。
+   - **模式二：登录后连接模式（免管理员权限）**：仅在登录 Windows 桌面后静默自动联网，适合无管理员权限的场景。
 
-3. **启用休眠唤醒 / 插拔网线自动重连（可选）**
-   - 如果运行 `setup.cmd` 时第 3 步提示权限不足未能创建事件触发任务，请右键 **`register-reconnect-task.cmd`**，选择 **「以管理员身份运行」** 即可补全注册（不影响已创建的开机启动项）。
+3. **手动补全计划任务（可选）**
+   - 登录后连接模式下，若第 3 步提示权限不足未能注册事件触发任务，可右键 **`register-reconnect-task.cmd`** 选择 **「以管理员身份运行」** 补全注册。
+   - 开机即连模式下已自动注册 `SYSTEM` 三触发器计划任务，无需额外操作。
 
 ## 文件说明
 
 | 文件 | 用途 |
 | --- | --- |
-| `setup.cmd` / `setup.ps1` | 交互式首次配置向导（DPAPI 加密保存凭据、配置开机自启并测通） |
-| `campus-login.ps1` | 核心探测与锐捷 ePortal 认证脚本（支持 `-CheckOnly`、`-VerboseConsole`） |
-| `run-hidden.vbs` | 隐藏 PowerShell 窗口的静默启动封装 |
-| `register-reconnect-task.cmd` / `register-reconnect-task.ps1` | 注册 `NTIT-CampusNet-AutoLogin` 断线/唤醒自动重连计划任务 |
-| `test-login.cmd` | 手动触发一次带控制台输出的登录测试 |
-| `uninstall.cmd` / `uninstall.ps1` | 一键删除开机启动项、计划任务及本机加密凭据与日志 |
+| `setup.cmd` / `setup.ps1` | 交互式配置向导（支持「开机即连」与「登录后连接」双模式及旧配置一键迁移） |
+| `campus-login.ps1` | 核心探测与锐捷 ePortal 认证脚本（自动适配 `SYSTEM` 与用户模式，支持 `-CheckOnly`、`-VerboseConsole`） |
+| `run-hidden.vbs` | 登录后连接模式隐藏 PowerShell 窗口的静默启动封装 |
+| `register-reconnect-task.cmd` / `register-reconnect-task.ps1` | 注册 `NTIT-CampusNet-AutoLogin` 计划任务（开机即连模式含三触发器） |
+| `test-login.cmd` | 手动触发一次带控制台输出的登录检测（开机即连模式下如需离线强测，请右键以管理员身份运行） |
+| `uninstall.cmd` / `uninstall.ps1` | 一键删除开机启动项、计划任务、系统级与用户级凭据及日志 |
 
 ## 测试与日志
 
-- **手动测试**：双击 **`test-login.cmd`** 可即时检查当前网络状态并在终端查看过程输出。
-- **运行日志**：后台自动运行的日志保存在 `%LOCALAPPDATA%\NTIT-AutoLogin\autologin.log`（自动保留最近 200 行）。
+- **手动测试**：双击 **`test-login.cmd`** 可即时检查当前网络状态并在终端查看过程输出（开机即连模式下若当前已在线会顺带打印最近 5 行系统日志；若处于未认证离线状态，请右键以管理员身份运行）。
+- **日志文件位置**：
+  - 开机即连模式（`SYSTEM`）：`%ProgramData%\NTIT-AutoLogin\autologin.log`
+  - 登录后连接模式：`%LOCALAPPDATA%\NTIT-AutoLogin\autologin.log`
+  （均自动保留最近 200 行）
 
 ## 卸载方法
 
-双击运行 **`uninstall.cmd`**，即可一键清理：
-- 开机启动快捷方式（`NTIT校园网自动登录.lnk`）
+双击运行 **`uninstall.cmd`**（若已启用开机即连模式，会自动请求管理员权限），即可一键清理：
 - 计划任务（`NTIT-CampusNet-AutoLogin`）
-- 本机加密凭据与日志目录（`%LOCALAPPDATA%\NTIT-AutoLogin`）
+- 系统级配置与日志目录（`%ProgramData%\NTIT-AutoLogin`）
+- 开机启动快捷方式（`NTIT校园网自动登录.lnk`）
+- 用户级配置与日志目录（`%LOCALAPPDATA%\NTIT-AutoLogin`）
 
 ## 隐私与安全说明
 
-- 账号凭据仅由 Windows DPAPI 为当前系统用户在当前电脑上加密存储，配置文件 `config.clixml` 位于 `%LOCALAPPDATA%`，不会被放入本仓库或上传至 GitHub。
+- 所有密码均通过 Windows DPAPI 加密存储在系统本机目录（`%ProgramData%` 或 `%LOCALAPPDATA%`），不会写入仓库目录或上传至 GitHub。
+- 开机即连模式的 `boot-config.json` 额外限制 NTFS 权限为仅 `SYSTEM` 与 `Administrators` 可访问，普通用户无法读取。
 - 若校园网平台开启了图形验证码或短信认证，脚本会记录提示并中止自动提交，需由用户在浏览器内手动完成验证。
 - 如学校自助服务平台（`https://172.168.100.20:8443/selfservice/`）已支持绑定本机 MAC 或开启无感知认证，也可直接在自助平台配置。
 

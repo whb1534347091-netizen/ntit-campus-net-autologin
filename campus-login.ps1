@@ -3,7 +3,8 @@ param(
     [int]$MaxWaitSeconds = 90,
     [switch]$VerboseConsole,
     [switch]$CheckOnly,
-    [string]$ConfigPath = (Join-Path $env:LOCALAPPDATA 'NTIT-AutoLogin\config.clixml')
+    [string]$ConfigPath = '',
+    [string]$LogDir = ''
 )
 
 Set-StrictMode -Version Latest
@@ -11,6 +12,119 @@ $ErrorActionPreference = 'Stop'
 
 $script:AppDataDir = Join-Path $env:LOCALAPPDATA 'NTIT-AutoLogin'
 $script:LogPath = Join-Path $script:AppDataDir 'autologin.log'
+$script:DpapiEntropy = [System.Text.Encoding]::UTF8.GetBytes('NTIT-CampusNet-AutoLogin-v1')
+$script:SkipLogFileWrite = $false
+
+function Test-IsSystemAccount {
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    return ($null -ne $identity.User -and $identity.User.Value -eq 'S-1-5-18')
+}
+
+function Test-IsAdministrator {
+    $identity = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+    $principal = New-Object System.Security.Principal.WindowsPrincipal($identity)
+    return $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Protect-MachineSecret {
+    param(
+        [AllowEmptyString()]
+        [string]$PlainText = ''
+    )
+    if ([string]::IsNullOrEmpty($PlainText)) {
+        return ''
+    }
+    Add-Type -AssemblyName System.Security
+    $plainBytes = [System.Text.Encoding]::UTF8.GetBytes($PlainText)
+    try {
+        $cipherBytes = [System.Security.Cryptography.ProtectedData]::Protect(
+            $plainBytes,
+            $script:DpapiEntropy,
+            [System.Security.Cryptography.DataProtectionScope]::LocalMachine
+        )
+        return [Convert]::ToBase64String($cipherBytes)
+    } finally {
+        [Array]::Clear($plainBytes, 0, $plainBytes.Length)
+    }
+}
+
+function Unprotect-MachineSecret {
+    param(
+        [AllowEmptyString()]
+        [string]$ProtectedBase64 = ''
+    )
+    if ([string]::IsNullOrWhiteSpace($ProtectedBase64)) {
+        return ''
+    }
+    Add-Type -AssemblyName System.Security
+    $cipherBytes = [Convert]::FromBase64String($ProtectedBase64.Trim())
+    $plainBytes = [System.Security.Cryptography.ProtectedData]::Unprotect(
+        $cipherBytes,
+        $script:DpapiEntropy,
+        [System.Security.Cryptography.DataProtectionScope]::LocalMachine
+    )
+    try {
+        return [System.Text.Encoding]::UTF8.GetString($plainBytes)
+    } finally {
+        [Array]::Clear($plainBytes, 0, $plainBytes.Length)
+    }
+}
+
+function Resolve-RuntimePaths {
+    param(
+        [string]$ExplicitConfigPath = '',
+        [string]$ExplicitLogDir = ''
+    )
+
+    $bootDir = Join-Path $env:ProgramData 'NTIT-AutoLogin'
+    $bootConfig = Join-Path $bootDir 'boot-config.json'
+    $userDir = Join-Path $env:LOCALAPPDATA 'NTIT-AutoLogin'
+    $userConfig = Join-Path $userDir 'config.clixml'
+
+    $resolvedConfig = ''
+    $resolvedLogDir = ''
+    $needsElevation = $false
+
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitConfigPath)) {
+        $resolvedConfig = $ExplicitConfigPath
+        $resolvedLogDir = if (-not [string]::IsNullOrWhiteSpace($ExplicitLogDir)) {
+            $ExplicitLogDir
+        } else {
+            Split-Path -Path $ExplicitConfigPath -Parent
+        }
+    } else {
+        $scriptDirTrim = if (-not [string]::IsNullOrWhiteSpace($PSScriptRoot)) { $PSScriptRoot.TrimEnd('\') } else { '' }
+        $bootDirTrim = $bootDir.TrimEnd('\')
+        $isBootScriptDir = ($scriptDirTrim -ne '' -and [string]::Equals($scriptDirTrim, $bootDirTrim, [System.StringComparison]::OrdinalIgnoreCase))
+
+        if ((Test-IsSystemAccount) -or $isBootScriptDir) {
+            $resolvedConfig = $bootConfig
+            $resolvedLogDir = $bootDir
+        } elseif ((Test-Path -LiteralPath $bootConfig) -and (Test-IsAdministrator)) {
+            $resolvedConfig = $bootConfig
+            $resolvedLogDir = $bootDir
+        } elseif ((Test-Path -LiteralPath $bootConfig) -and -not (Test-Path -LiteralPath $userConfig)) {
+            $resolvedConfig = $bootConfig
+            $resolvedLogDir = $bootDir
+            $needsElevation = $true
+        } else {
+            $resolvedConfig = $userConfig
+            $resolvedLogDir = $userDir
+        }
+    }
+
+    if (-not [string]::IsNullOrWhiteSpace($ExplicitLogDir)) {
+        $resolvedLogDir = $ExplicitLogDir
+    }
+
+    return @{
+        Mode                        = if ($resolvedConfig.EndsWith('.json', [System.StringComparison]::OrdinalIgnoreCase)) { 'Boot' } else { 'User' }
+        ConfigPath                  = $resolvedConfig
+        LogDir                      = $resolvedLogDir
+        LogPath                     = Join-Path $resolvedLogDir 'autologin.log'
+        NeedsElevationForBootConfig = $needsElevation
+    }
+}
 
 function Write-Log {
     param(
@@ -24,6 +138,10 @@ function Write-Log {
 
     if ($VerboseConsole -or $CheckOnly) {
         Write-Host $line
+    }
+
+    if ($script:SkipLogFileWrite) {
+        return
     }
 
     if ($CheckOnly -and -not (Test-Path -LiteralPath $script:AppDataDir)) {
@@ -43,7 +161,7 @@ function Write-Log {
             [System.IO.File]::WriteAllLines($script:LogPath, $trimmed, $utf8NoBom)
         }
     } catch {
-        if ($VerboseConsole) {
+        if ($VerboseConsole -and -not $script:SkipLogFileWrite) {
             Write-Host "[$timestamp] [WARN] 写入日志失败: $($_.Exception.Message)"
         }
     }
@@ -76,6 +194,65 @@ function ConvertFrom-SecureStringPlain {
         if ($bstr -ne [IntPtr]::Zero) {
             [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
         }
+    }
+}
+
+function Get-SafeProp {
+    param(
+        [AllowNull()]
+        $Object,
+        [Parameter(Mandatory = $true)]
+        [string]$Name,
+        [AllowEmptyString()]
+        [string]$Default = ''
+    )
+    if ($null -eq $Object) {
+        return $Default
+    }
+    $prop = $Object.PSObject.Properties[$Name]
+    if ($null -eq $prop -or $null -eq $prop.Value) {
+        return $Default
+    }
+    return [string]$prop.Value
+}
+
+function Load-AutoLoginConfig {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    if (-not (Test-Path -LiteralPath $Path)) {
+        throw "未找到配置文件: $Path"
+    }
+
+    if ($Path.EndsWith('.json', [System.StringComparison]::OrdinalIgnoreCase)) {
+        $rawText = [System.IO.File]::ReadAllText($Path, [System.Text.Encoding]::UTF8)
+        $json = $rawText | ConvertFrom-Json
+        $fmt = Get-SafeProp -Object $json -Name 'Format'
+        if ($fmt -ne 'DPAPI-LocalMachine-v1') {
+            throw "不支持的配置格式: $fmt"
+        }
+        $pwdProtected = Get-SafeProp -Object $json -Name 'PasswordProtectedBase64'
+        $opPwdProtected = Get-SafeProp -Object $json -Name 'OperatorPwdProtectedBase64'
+        return @{
+            Username              = Get-SafeProp -Object $json -Name 'Username'
+            PlainPassword         = Unprotect-MachineSecret -ProtectedBase64 $pwdProtected
+            Service               = Get-SafeProp -Object $json -Name 'Service'
+            OperatorUserId        = Get-SafeProp -Object $json -Name 'OperatorUserId'
+            OperatorPlainPassword = Unprotect-MachineSecret -ProtectedBase64 $opPwdProtected
+        }
+    }
+
+    $clixml = Import-Clixml -LiteralPath $Path
+    $pwdSecProp = $clixml.PSObject.Properties['Password']
+    $opPwdSecProp = $clixml.PSObject.Properties['OperatorPwd']
+    return @{
+        Username              = Get-SafeProp -Object $clixml -Name 'Username'
+        PlainPassword         = if ($null -ne $pwdSecProp) { ConvertFrom-SecureStringPlain -Sec $pwdSecProp.Value } else { '' }
+        Service               = Get-SafeProp -Object $clixml -Name 'Service'
+        OperatorUserId        = Get-SafeProp -Object $clixml -Name 'OperatorUserId'
+        OperatorPlainPassword = if ($null -ne $opPwdSecProp) { ConvertFrom-SecureStringPlain -Sec $opPwdSecProp.Value } else { '' }
     }
 }
 
@@ -166,7 +343,7 @@ function Invoke-NoProxyHttpRequest {
         [ValidateSet('GET', 'POST')]
         [string]$Method = 'GET',
         [string]$Body = '',
-        [int]$TimeoutMs = 5000
+        [int]$TimeoutMs = 3000
     )
 
     $result = @{
@@ -183,7 +360,7 @@ function Invoke-NoProxyHttpRequest {
         $req.AllowAutoRedirect = $false
         $req.Timeout = $TimeoutMs
         $req.ReadWriteTimeout = $TimeoutMs
-        $req.UserAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) NTIT-AutoLogin/1.0'
+        $req.UserAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) NTIT-AutoLogin/2.0'
 
         if ($Method -eq 'POST') {
             $req.ContentType = 'application/x-www-form-urlencoded; charset=UTF-8'
@@ -323,23 +500,38 @@ function Wait-NetworkReady {
         if ((Get-Date) -ge $deadline) {
             return $false
         }
-        Start-Sleep -Seconds 1
+        Start-Sleep -Milliseconds 500
     }
 }
 
+function Test-OnlineFast {
+    $r1 = Invoke-NoProxyHttpRequest -Uri 'http://www.msftconnecttest.com/connecttest.txt' -Method 'GET' -TimeoutMs 2000
+    if ([string]::IsNullOrEmpty($r1.Error) -and $r1.StatusCode -eq 200 -and $r1.BodyText.Trim() -eq 'Microsoft Connect Test') {
+        return $true
+    }
+
+    $r2 = Invoke-NoProxyHttpRequest -Uri 'http://connect.rom.miui.com/generate_204' -Method 'GET' -TimeoutMs 2000
+    if ([string]::IsNullOrEmpty($r2.Error) -and $r2.StatusCode -eq 204) {
+        return $true
+    }
+
+    return $false
+}
+
 function Probe-PortalStatus {
-    $probeUrls = @(
-        'http://www.msftconnecttest.com/connecttest.txt',
-        'http://123.123.123.123/',
-        'http://www.msftconnecttest.com/redirect'
+    $probes = @(
+        @{ Url = 'http://www.msftconnecttest.com/connecttest.txt'; TimeoutMs = 2500 },
+        @{ Url = 'http://connect.rom.miui.com/generate_204'; TimeoutMs = 2000 },
+        @{ Url = 'http://123.123.123.123/'; TimeoutMs = 2000 }
     )
 
     $lastDetail = 'No redirect or online response received'
 
-    foreach ($startUrl in $probeUrls) {
-        $currentUrl = $startUrl
+    foreach ($probe in $probes) {
+        $currentUrl = $probe.Url
+        $timeoutMs = [int]$probe.TimeoutMs
         for ($hop = 0; $hop -lt 3; $hop++) {
-            $resp = Invoke-NoProxyHttpRequest -Uri $currentUrl -Method 'GET' -TimeoutMs 5000
+            $resp = Invoke-NoProxyHttpRequest -Uri $currentUrl -Method 'GET' -TimeoutMs $timeoutMs
             if (-not [string]::IsNullOrEmpty($resp.Error)) {
                 $lastDetail = "Probe error ($currentUrl): $($resp.Error)"
                 break
@@ -353,6 +545,16 @@ function Probe-PortalStatus {
                     PortalBase  = ''
                     QueryString = ''
                     Detail      = 'Connected (msftconnecttest)'
+                }
+            }
+
+            if ($currentUrl -eq 'http://connect.rom.miui.com/generate_204' -and
+                $resp.StatusCode -eq 204) {
+                return @{
+                    State       = 'Online'
+                    PortalBase  = ''
+                    QueryString = ''
+                    Detail      = 'Connected (generate_204)'
                 }
             }
 
@@ -374,6 +576,11 @@ function Probe-PortalStatus {
                 }
             }
 
+            if ($nextUrl -match '(?i)^https?://[^/]*\bmsn\.(com|cn)\b') {
+                $lastDetail = "Ignored non-portal redirect ($nextUrl)"
+                break
+            }
+
             $lastDetail = "Redirected from $currentUrl -> $nextUrl"
             $currentUrl = $nextUrl
         }
@@ -385,25 +592,6 @@ function Probe-PortalStatus {
         QueryString = ''
         Detail      = $lastDetail
     }
-}
-
-function Get-SafeProp {
-    param(
-        [AllowNull()]
-        $Object,
-        [Parameter(Mandatory = $true)]
-        [string]$Name,
-        [AllowEmptyString()]
-        [string]$Default = ''
-    )
-    if ($null -eq $Object) {
-        return $Default
-    }
-    $prop = $Object.PSObject.Properties[$Name]
-    if ($null -eq $prop -or $null -eq $prop.Value) {
-        return $Default
-    }
-    return [string]$prop.Value
 }
 
 function Invoke-PortalLoginAttempt {
@@ -535,6 +723,12 @@ function Invoke-PortalLoginAttempt {
 }
 
 function Invoke-CampusAutoLoginMain {
+    $paths = Resolve-RuntimePaths -ExplicitConfigPath $ConfigPath -ExplicitLogDir $LogDir
+    $script:AppDataDir = $paths.LogDir
+    $script:LogPath = $paths.LogPath
+    $script:SkipLogFileWrite = [bool]$paths.NeedsElevationForBootConfig
+    $activeConfigPath = $paths.ConfigPath
+
     $mutex = $null
     $acquired = $false
     try {
@@ -561,26 +755,37 @@ function Invoke-CampusAutoLoginMain {
 
         $probe = Probe-PortalStatus
         if ($CheckOnly) {
-            Write-Log -Message "[CheckOnly] State=$($probe.State) Detail=$($probe.Detail)" -Level 'INFO'
+            Write-Log -Message "[CheckOnly] Mode=$($paths.Mode) State=$($probe.State) Detail=$($probe.Detail)" -Level 'INFO'
             return 0
         }
 
         if ($probe.State -eq 'Online') {
             Write-Log -Message "网络已在线 ($($probe.Detail))，无需登录。" -Level 'INFO'
+            if ($VerboseConsole -and $paths.NeedsElevationForBootConfig -and (Test-Path -LiteralPath $script:LogPath)) {
+                try {
+                    Write-Host '--- 最近开机即连日志 ---' -ForegroundColor Cyan
+                    Get-Content -LiteralPath $script:LogPath -Tail 5 -Encoding UTF8 | ForEach-Object { Write-Host $_ }
+                } catch {}
+            }
             return 0
         }
 
-        if (-not (Test-Path -LiteralPath $ConfigPath)) {
-            Write-Log -Message "未找到加密配置文件: $ConfigPath。请先双击运行 setup.cmd 完成初始化配置。" -Level 'ERROR'
+        if ($paths.NeedsElevationForBootConfig) {
+            Write-Log -Message '当前已启用「开机即连（SYSTEM）」模式，普通权限无法读取系统级加密凭据。如需手动测试登录，请右键 test-login.cmd 选择「以管理员身份运行」。' -Level 'WARN'
             return 2
         }
 
-        $config = Import-Clixml -LiteralPath $ConfigPath
-        $username = [string]$config.Username
-        $plainPassword = ConvertFrom-SecureStringPlain -Sec $config.Password
-        $service = [string]$config.Service
-        $operatorUserId = [string]$config.OperatorUserId
-        $operatorPwd = ConvertFrom-SecureStringPlain -Sec $config.OperatorPwd
+        if (-not (Test-Path -LiteralPath $activeConfigPath)) {
+            Write-Log -Message "未找到加密配置文件: $activeConfigPath。请先双击运行 setup.cmd 完成初始化配置。" -Level 'ERROR'
+            return 2
+        }
+
+        $cfg = Load-AutoLoginConfig -Path $activeConfigPath
+        $username = $cfg.Username
+        $plainPassword = $cfg.PlainPassword
+        $service = $cfg.Service
+        $operatorUserId = $cfg.OperatorUserId
+        $operatorPwd = $cfg.OperatorPlainPassword
 
         if ([string]::IsNullOrWhiteSpace($username) -or [string]::IsNullOrEmpty($plainPassword)) {
             Write-Log -Message '配置文件中的学号或密码为空，请重新运行 setup.cmd。' -Level 'ERROR'
@@ -597,13 +802,13 @@ function Invoke-CampusAutoLoginMain {
             if ($probe.State -ne 'Portal') {
                 Write-Log -Message "第 $attempt/$maxAttempts 次探测未发现认证门户 ($($probe.Detail))。" -Level 'WARN'
                 if ($attempt -lt $maxAttempts) {
-                    Start-Sleep -Seconds 3
+                    Start-Sleep -Seconds 2
                     $probe = Probe-PortalStatus
                 }
                 continue
             }
 
-            Write-Log -Message "第 $attempt/$maxAttempts 次尝试登录校园网 (账号: $username, 服务: $service, 门户: $($probe.PortalBase))..." -Level 'INFO'
+            Write-Log -Message "第 $attempt/$maxAttempts 次尝试登录校园网 (模式: $($paths.Mode), 账号: $username, 服务: $service, 门户: $($probe.PortalBase))..." -Level 'INFO'
             $loginOutcome = Invoke-PortalLoginAttempt `
                 -PortalBase $probe.PortalBase `
                 -RawQueryString $probe.QueryString `
@@ -614,12 +819,16 @@ function Invoke-CampusAutoLoginMain {
                 -OperatorPlainPassword $operatorPwd
 
             if ($loginOutcome.Outcome -eq 'Success') {
-                Start-Sleep -Seconds 1
-                $verify = Probe-PortalStatus
-                if ($verify.State -eq 'Online') {
+                Start-Sleep -Milliseconds 500
+                $onlineOk = Test-OnlineFast
+                if (-not $onlineOk) {
+                    Start-Sleep -Milliseconds 1000
+                    $onlineOk = Test-OnlineFast
+                }
+                if ($onlineOk) {
                     Write-Log -Message "校园网登录成功并已连通外网 ($($loginOutcome.Message))。" -Level 'INFO'
                 } else {
-                    Write-Log -Message "门户返回登录成功 ($($loginOutcome.Message))，当前外网探测状态: $($verify.State) ($($verify.Detail))。" -Level 'INFO'
+                    Write-Log -Message "门户返回登录成功 ($($loginOutcome.Message))，外网快速探测暂未响应（网络可能正在放行）。" -Level 'INFO'
                 }
                 return 0
             }
@@ -631,7 +840,7 @@ function Invoke-CampusAutoLoginMain {
 
             Write-Log -Message $loginOutcome.Message -Level 'WARN'
             if ($attempt -lt $maxAttempts) {
-                Start-Sleep -Seconds 3
+                Start-Sleep -Seconds 2
                 $probe = Probe-PortalStatus
             }
         }
